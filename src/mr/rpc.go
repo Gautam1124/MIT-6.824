@@ -20,6 +20,23 @@ type ExampleArgs struct {
 
 type ExampleReply struct {
 	Y int
+	//filename string
+	//word string
+	//op int {0:map, 1: reduce}
+	//
+}
+
+type Reply struct {
+	Filename string
+	ReduceId int
+	MapId int
+	NReduce int
+}
+
+type Args struct {
+	MapId int
+	ReduceId int
+	Done int
 }
 
 // Add your RPC definitions here.
