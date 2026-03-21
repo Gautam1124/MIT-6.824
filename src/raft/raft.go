@@ -17,14 +17,18 @@ package raft
 //   in the same server.
 //
 
-import "sync"
-import "sync/atomic"
-import "../labrpc"
+import (
+	"fmt"
+	"math/rand"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"../labrpc"
+)
 
 // import "bytes"
 // import "../labgob"
-
-
 
 //
 // as each Raft peer becomes aware that successive log entries are
@@ -46,12 +50,29 @@ type ApplyMsg struct {
 //
 // A Go object implementing a single Raft peer.
 //
+type RaftRole int
+
+const (
+	Leader RaftRole = 0
+	Candidate RaftRole = 1
+	Follower RaftRole = 2
+)
+
 type Raft struct {
 	mu        sync.Mutex          // Lock to protect shared access to this peer's state
 	peers     []*labrpc.ClientEnd // RPC end points of all peers
 	persister *Persister          // Object to hold this peer's persisted state
 	me        int                 // this peer's index into peers[]
 	dead      int32               // set by Kill()
+	currentTerm int
+	//
+	votedFor int
+	// Logs
+	role RaftRole
+
+	lastHeartbeatTime time.Time
+
+	electionTimeout time.Duration
 
 	// Your data here (2A, 2B, 2C).
 	// Look at the paper's Figure 2 for a description of what
@@ -65,6 +86,8 @@ func (rf *Raft) GetState() (int, bool) {
 
 	var term int
 	var isleader bool
+	term = rf.currentTerm
+	isleader = rf.role == Leader 
 	// Your code here (2A).
 	return term, isleader
 }
@@ -90,7 +113,7 @@ func (rf *Raft) persist() {
 // restore previously persisted state.
 //
 func (rf *Raft) readPersist(data []byte) {
-	if data == nil || len(data) < 1 { // bootstrap without any state?
+	if (len(data) < 1) { // bootstrap without any state?
 		return
 	}
 	// Your code here (2C).
@@ -117,6 +140,8 @@ func (rf *Raft) readPersist(data []byte) {
 //
 type RequestVoteArgs struct {
 	// Your data here (2A, 2B).
+	CandiateTerm int
+	CandidateId int
 }
 
 //
@@ -125,6 +150,8 @@ type RequestVoteArgs struct {
 //
 type RequestVoteReply struct {
 	// Your data here (2A).
+	Voted bool
+	Term int
 }
 
 //
@@ -132,7 +159,71 @@ type RequestVoteReply struct {
 //
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	// Your code here (2A, 2B).
+	rf.mu.Lock()
+	
+	candidateTerm := args.CandiateTerm
+	if rf.currentTerm < candidateTerm {
+		rf.votedFor = -1
+		rf.currentTerm = candidateTerm
+		rf.role = Follower
+	}
+
+	if rf.currentTerm > candidateTerm {
+		reply.Term = rf.currentTerm
+		reply.Voted = false
+	}else if rf.votedFor == -1 || rf.votedFor == args.CandidateId {
+		reply.Voted = true
+		reply.Term = rf.currentTerm
+		rf.votedFor = args.CandidateId
+		rf.role = Follower
+		rf.electionTimeout = time.Duration(150 + rand.Intn(150)) * time.Millisecond
+		rf.lastHeartbeatTime = time.Now()
+	}else
+	{
+		reply.Voted = false
+		reply.Term = rf.currentTerm
+	}
+
+	rf.mu.Unlock()
+
 }
+
+type AppendEntriesArgs struct {
+	CurrentTerm int
+	LeaderId int
+
+}
+type AppendEntriesReply struct {
+	Success bool
+	Term int
+}
+
+func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
+	rf.mu.Lock()
+
+	if rf.currentTerm < args.CurrentTerm {
+		rf.role = Follower
+		rf.votedFor = -1
+		rf.currentTerm = args.CurrentTerm
+		rf.electionTimeout =   time.Duration((150 + rand.Intn(150))) * time.Millisecond
+		rf.lastHeartbeatTime = time.Now()
+		reply.Success = true
+
+	}else if rf.currentTerm == args.CurrentTerm {
+		rf.role = Follower
+		rf.electionTimeout =   time.Duration((150 + rand.Intn(150))) * time.Millisecond
+		rf.lastHeartbeatTime = time.Now()
+		reply.Success = true
+
+	}else 
+	{
+		reply.Success = false
+		
+	}
+	reply.Term = rf.currentTerm
+	rf.mu.Unlock()
+}
+
 
 //
 // example code to send a RequestVote RPC to a server.
@@ -225,16 +316,157 @@ func (rf *Raft) killed() bool {
 // tester or service expects Raft to send ApplyMsg messages.
 // Make() must return quickly, so it should start goroutines
 // for any long-running work.
-//
+
+func (rf *Raft) sendHeartBeat(server int) {
+	args := AppendEntriesArgs{}
+	reply := AppendEntriesReply{}
+	rf.mu.Lock()
+	args.CurrentTerm = rf.currentTerm
+	args.LeaderId = rf.me
+	rf.mu.Unlock()
+	
+	ok := rf.peers[server].Call("Raft.AppendEntries", &args, &reply)
+
+	rf.mu.Lock()
+	if ok {
+		if reply.Term > rf.currentTerm {
+			rf.currentTerm = reply.Term
+			rf.role = Follower
+			rf.votedFor = -1
+		}
+	}else 
+	{
+		fmt.Println("Network error or server is dead.")
+	}
+	rf.mu.Unlock()
+
+}
+
+
+func (rf *Raft) start_election() {
+	rf.mu.Lock()
+	rf.role = Candidate
+	rf.currentTerm += 1
+	rf.votedFor = rf.me
+	rf.lastHeartbeatTime = time.Now()
+	rf.electionTimeout = time.Duration(150 + rand.Intn(150)) * time.Millisecond
+	electionTerm := rf.currentTerm
+	voteCount := 1
+	for indx, _ := range rf.peers {
+		if rf.role != Candidate {
+			break
+		}
+		if indx == rf.me {
+			continue
+		}
+		if rf.currentTerm != electionTerm {
+			rf.role = Follower
+			break
+		}
+		rf.mu.Unlock()
+
+		go func (server int){
+			Args := RequestVoteArgs{}
+			Reply := RequestVoteReply{}
+			Args.CandiateTerm = electionTerm
+			Args.CandidateId = rf.me
+			
+			ok := rf.sendRequestVote(server, &Args, &Reply)
+			rf.mu.Lock()
+			if ok {
+				if rf.currentTerm < Reply.Term {
+					rf.role = Follower
+					rf.currentTerm = Reply.Term
+					rf.votedFor = -1
+				}
+				if Reply.Voted == true {
+					voteCount ++
+				}
+	
+				if rf.role == Candidate && rf.currentTerm == electionTerm && voteCount > len(rf.peers)/2 {
+					rf.role = Leader
+					for server, _ := range rf.peers {
+						if rf.role != Leader {
+							break
+						}
+						if server == rf.me {
+							continue
+						}
+						rf.mu.Unlock()
+						go rf.sendHeartBeat(server)
+						rf.mu.Lock()
+					}
+				}
+
+			}else 
+			{
+				fmt.Println("Network error or server is dead.")
+			}
+			rf.mu.Unlock()
+	
+		}(indx)
+
+		rf.mu.Lock()
+
+	}
+	rf.mu.Unlock()
+}
+
+
+func (rf *Raft)ticker() {
+	// fmt.Printf("Ticker running for %d and term = %d, role = %d\n", rf.me, rf.currentTerm, rf.role)
+	rf.mu.Lock()
+	for rf.killed() == false {
+		role := rf.role
+		rf.mu.Unlock()
+
+		if role == Leader {
+			time.Sleep(100*time.Millisecond)	// Don't know about the logic of keeping those times
+
+			rf.mu.Lock()
+			for server, _ := range rf.peers {
+				if rf.role != Leader {
+					break
+				}
+				if server == rf.me {continue}
+				rf.mu.Unlock()
+				go rf.sendHeartBeat(server)
+				rf.mu.Lock()
+			}
+		}else {
+			time.Sleep(10*time.Millisecond)
+
+			rf.mu.Lock()
+			if time.Since(rf.lastHeartbeatTime) >= rf.electionTimeout {
+
+				rf.mu.Unlock()
+				go rf.start_election()
+				rf.mu.Lock()
+			}
+		}
+	}
+	rf.mu.Unlock()
+}
+
 func Make(peers []*labrpc.ClientEnd, me int,
 	persister *Persister, applyCh chan ApplyMsg) *Raft {
 	rf := &Raft{}
+	rf.mu.Lock()
+
 	rf.peers = peers
 	rf.persister = persister
 	rf.me = me
+	rf.role = Follower
+	rf.currentTerm = 1
+	rf.votedFor = -1
+	rf.dead = 0
+	rf.lastHeartbeatTime = time.Now()
+	rf.electionTimeout = time.Duration(150 + rand.Intn(150)) * time.Millisecond
 
+	rf.mu.Unlock()
 	// Your initialization code here (2A, 2B, 2C).
-
+	// fmt.Printf("The role of server %d is %d\n", rf.me, rf.role)
+	go rf.ticker() 
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
 
